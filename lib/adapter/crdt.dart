@@ -1,7 +1,9 @@
 import 'dart:async';
 
+import 'package:crdt/crdt.dart';
 import 'package:flutter_surrealdb/flutter_surrealdb.dart';
 import 'package:metis/adapter.dart';
+import 'package:metis/adapter/json_diff.dart';
 import 'package:metis/adapter/migration.dart';
 import 'package:metis/adapter/sync/fields.dart';
 import 'package:metis/adapter/sync/repo.dart';
@@ -76,8 +78,8 @@ class CrdtAdapterRepo extends SyncRepo {
       return null;
     }
     if (adapter._fieldSchemas.containsKey(meta.entry.tb)) {
-      final doc = await adapter.db.writeTransaction(
-          (txn) => adapter._readFieldDoc(txn, meta.entry));
+      final doc = await adapter.db
+          .writeTransaction((txn) => adapter._readFieldDoc(txn, meta.entry));
       return doc?.toWire();
     }
     final data = await adapter.db.select(meta.entry);
@@ -269,8 +271,7 @@ class CrdtAdapter extends Adapter {
       });
     }
     if (from < 3) {
-      await db.query(
-          'DEFINE FIELD IF NOT EXISTS heads ON TABLE $crdtTableName '
+      await db.query('DEFINE FIELD IF NOT EXISTS heads ON TABLE $crdtTableName '
           'TYPE option<object> FLEXIBLE;');
     }
   }
@@ -396,6 +397,94 @@ class CrdtAdapter extends Adapter {
       marks: marks,
       heads: meta.heads ?? {meta.hlc.nodeId: meta.hlc},
     );
+  }
+
+  FieldCrdt _fieldSchema(DBRecord record) {
+    final schema = _fieldSchemas[record.tb];
+    if (schema == null) {
+      throw ArgumentError.value(
+          record, 'record', 'is not in a table synced with a FieldCrdt');
+    }
+    return schema;
+  }
+
+  static bool _sameElement(Object? a, Object? b) =>
+      a == b || jsonValueEquals(a, b);
+
+  Future<DateTime?> fieldChangedAt(DBRecord record, String path,
+      {Object? element}) async {
+    final schema = _fieldSchema(record);
+    final doc = await db.writeTransaction((txn) => _readFieldDoc(txn, record));
+    if (doc == null || doc.deleted) return null;
+    final row = doc.row!;
+    if (element == null) {
+      final explicit = doc.stamps[path];
+      if (explicit != null) return explicit.dateTime;
+      final fallback = schema.lww[path];
+      return jsonValueEquals(row[path] ?? fallback, fallback)
+          ? null
+          : doc.base.dateTime;
+    }
+    final mark = doc.marks[path]
+        ?.where((mark) => _sameElement(mark.value, element))
+        .lastOrNull;
+    if (mark != null) return mark.stamp.dateTime;
+    final present = ((row[path] as List?) ?? const [])
+        .any((value) => _sameElement(value, element));
+    return present ? doc.base.dateTime : null;
+  }
+
+  Future<void> backdateField(DBRecord record, String path, DateTime at,
+      {Iterable<Object?>? elements}) async {
+    _fieldSchema(record);
+    await db.writeTransaction((txn) async {
+      final doc = await _readFieldDoc(txn, record);
+      if (doc == null || doc.deleted) return;
+      final now = DateTime.now().toUtc();
+      final stamp = Hlc(at.isAfter(now) ? now : at, 0, nodeId);
+      final hlc = now.isAfter(doc.hlc.dateTime)
+          ? Hlc(now, 0, nodeId)
+          : Hlc(doc.hlc.dateTime, doc.hlc.counter + 1, nodeId);
+      final stamps = {...doc.stamps};
+      final marks = {...doc.marks};
+      if (elements == null) {
+        stamps[path] = stamp;
+      } else {
+        final row = ((doc.row![path] as List?) ?? const []);
+        final old = doc.marks[path] ?? const <SetMark>[];
+        marks[path] = [
+          for (final mark in old)
+            if (elements.any((e) => _sameElement(mark.value, e)))
+              SetMark(mark.value, stamp, mark.present)
+            else
+              mark,
+          // Elements present since the row's base carry no mark of their own.
+          for (final element in elements)
+            if (!old.any((mark) => _sameElement(mark.value, element)))
+              SetMark(element, stamp,
+                  row.any((value) => _sameElement(value, element))),
+        ];
+      }
+      final heads = {...doc.heads, nodeId: hlc};
+      final updated = FieldDoc(
+        row: doc.row,
+        deleted: false,
+        hlc: hlc,
+        base: doc.base,
+        stamps: stamps,
+        marks: marks,
+        heads: heads,
+      );
+      await txn.query('UPSERT \$meta CONTENT \$crdt;', vars: {
+        'meta': _getSyncRecord(record),
+        'crdt': SyncData(hlc: hlc, deleted: false, entry: record, heads: heads)
+            .toDB(),
+      });
+      await txn.query('UPSERT \$side CONTENT \$fields;', vars: {
+        'side': _getFieldsRecord(record),
+        'fields': updated.sidecarToDB(),
+      });
+    });
   }
 
   Future<void> _applyFieldDoc(
