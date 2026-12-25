@@ -543,8 +543,12 @@ String fieldEventBody(
   line(r'LET $empty = {};');
   line(r'LET $b = $before ?? $empty;');
   line(r'LET $a = $after ?? $empty;');
-  line('LET \$entry = type::record("$crdtTable",[record::tb(\$value.id),record::id(\$value.id)]);');
-  line('LET \$sidekey = type::record("$fieldsTable",[record::tb(\$value.id),record::id(\$value.id)]);');
+  final entryRecord =
+      'type::record("$crdtTable",[record::tb(\$value.id),record::id(\$value.id)])';
+  final sideRecord =
+      'type::record("$fieldsTable",[record::tb(\$value.id),record::id(\$value.id)])';
+  line('LET \$entry = $entryRecord;');
+  line('LET \$sidekey = $sideRecord;');
   line(r'LET $curr = SELECT * FROM ONLY $entry;');
   line(r'LET $side = SELECT * FROM ONLY $sidekey;');
   line(r'LET $deleted = $event == "DELETE";');
@@ -558,27 +562,15 @@ String fieldEventBody(
 
   final scalarVars = <String>[];
   final setChecks = <String>[];
-  final setUpdates = StringBuffer();
+  final setChanges = <String>[];
 
-  // Marks are appended one by one: selecting from a list of record links
-  // would fetch the records.
-  String setUpdate(String pathExpr, String before, String after) => '''
-LET \$path = $pathExpr;
-LET \$old = (SELECT VALUE fields FROM ONLY \$sidekey)[\$path] ?? [];
-LET \$added = array::complement($after, $before);
-LET \$removed = array::complement($before, $after);
-LET \$changed = array::concat(\$added, \$removed);
-LET \$kept = SELECT VALUE \$this FROM \$old WHERE \$this.v NOT IN \$changed;
-UPDATE \$sidekey SET fields = object::extend(fields, object::from_entries([[\$path, \$kept]]));
-FOR \$v IN \$added {
-  LET \$list = array::append((SELECT VALUE fields FROM ONLY \$sidekey)[\$path], { v: \$v, s: \$stamp, a: true });
-  UPDATE \$sidekey SET fields = object::extend(fields, object::from_entries([[\$path, \$list]]));
-};
-FOR \$v IN \$removed {
-  LET \$list = array::append((SELECT VALUE fields FROM ONLY \$sidekey)[\$path], { v: \$v, s: \$stamp, a: false });
-  UPDATE \$sidekey SET fields = object::extend(fields, object::from_entries([[\$path, \$list]]));
-};
-''';
+  String setChange(String pathExpr, String before, String after) =>
+      '{ path: $pathExpr, added: array::complement($after, $before), '
+      'removed: array::complement($before, $after) }';
+
+  String marks(String list, bool present) =>
+      '(SELECT VALUE { v: \$parent.$list[\$this], s: \$stamp, a: $present } '
+      'FROM array::range(0, array::len(\$parent.$list)))';
 
   var index = 0;
   schema.groups.forEach((name, fields) {
@@ -630,13 +622,11 @@ FOR \$v IN \$removed {
       line('LET $variable = SELECT VALUE \$this FROM ${m}ch '
           'WHERE (${m}b[\$this].$name ?? []) != (${m}a[\$this].$name ?? []);');
       setChecks.add('array::len($variable) > 0');
-      setUpdates.writeln('FOR \$k IN $variable {');
-      setUpdates.write(setUpdate(
-        "string::concat('$field/', \$k, '/$name')",
-        '(${m}b[\$k].$name ?? [])',
-        '(${m}a[\$k].$name ?? [])',
-      ));
-      setUpdates.writeln('};');
+      setChanges.add('(SELECT VALUE ${setChange(
+        "string::concat('$field/', \$this, '/$name')",
+        '(${m}b[\$this].$name ?? [])',
+        '(${m}a[\$this].$name ?? [])',
+      )} FROM $variable)');
     }
   });
 
@@ -644,9 +634,8 @@ FOR \$v IN \$removed {
     final before = '(\$b.$field ?? [])';
     final after = '(\$a.$field ?? [])';
     setChecks.add('$before != $after');
-    setUpdates.writeln('IF $before != $after {');
-    setUpdates.write(setUpdate(quote(field), before, after));
-    setUpdates.writeln('};');
+    setChanges.add('IF $before != $after '
+        '{ [${setChange(quote(field), before, after)}] } ELSE { [] }');
   }
 
   line('LET \$paths = array::flatten([${scalarVars.join(', ')}]);');
@@ -654,18 +643,25 @@ FOR \$v IN \$removed {
   line('IF !\$reset AND !($anyChange) { RETURN NULL; };');
   line(r'LET $legacy = IF $known { [$curr.timestamp, $curr.count, $curr.node] } ELSE { $stamp };');
   line(r'LET $base = IF $reset { $stamp } ELSE { $side.base ?? $legacy };');
-  line(r'LET $newFields = object::from_entries(SELECT VALUE [$this, $stamp] FROM $paths);');
-  line(r'LET $fields = IF $reset { $empty } ELSE { object::extend($side.fields ?? $empty, $newFields) };');
-  line(r'LET $oldHeads = IF $known { $curr.heads ?? object::from_entries([[$curr.node, $legacy]]) } ELSE { $empty };');
-  line('LET \$heads = object::extend(\$oldHeads, object::from_entries([[${quote(nodeId)}, \$stamp]]));');
-  line('UPSERT \$entry CONTENT { timestamp: \$ts, count: \$count, deleted: \$deleted, '
+  line(
+      r'LET $newFields = object::from_entries(SELECT VALUE [$this, $stamp] FROM $paths);');
+  line('LET \$setChanges = IF \$reset { [] } '
+      'ELSE { array::flatten([${setChanges.join(', ')}]) };');
+  line(
+      'LET \$setFields = object::from_entries(SELECT VALUE [\$this.path, array::concat('
+      '(SELECT VALUE \$this FROM (\$side.fields[\$parent.path] ?? []) '
+      'WHERE \$this.v NOT IN array::concat(\$parent.added, \$parent.removed)), '
+      '${marks('added', true)}, ${marks('removed', false)})] FROM \$setChanges);');
+  line(r'LET $fields = IF $reset { $empty } ELSE { '
+      r'object::extend(object::extend($side.fields ?? $empty, $newFields), $setFields) };');
+  line(
+      r'LET $oldHeads = IF $known { $curr.heads ?? object::from_entries([[$curr.node, $legacy]]) } ELSE { $empty };');
+  line(
+      'LET \$heads = object::extend(\$oldHeads, object::from_entries([[${quote(nodeId)}, \$stamp]]));');
+  line(
+      'UPSERT $entryRecord CONTENT { timestamp: \$ts, count: \$count, deleted: \$deleted, '
       'entry: \$value.id, node: ${quote(nodeId)}, heads: \$heads };');
-  line(r'UPSERT $sidekey CONTENT { base: $base, fields: $fields };');
-  if (setUpdates.isNotEmpty) {
-    line('IF !\$reset {');
-    out.write(setUpdates);
-    line('};');
-  }
+  line('UPSERT $sideRecord CONTENT { base: \$base, fields: \$fields };');
   line('RETURN NULL;');
   return out.toString();
 }

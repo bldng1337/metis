@@ -316,6 +316,8 @@ class CrdtAdapter extends Adapter {
             'DEFINE EVENT OVERWRITE sync ON ${table.table.tb} THEN {\n$body};');
         continue;
       }
+      final target = 'type::record("$crdtTableName",'
+          '[record::tb(\$value.id),record::id(\$value.id)])';
       //TODO: This is a possible injection point but as far as I can tell its not possible to use the vars for a define statement 2.0
       out.writeln("""
           DEFINE EVENT OVERWRITE sync ON ${table.table.tb} THEN {
@@ -324,19 +326,19 @@ class CrdtAdapter extends Adapter {
           // CRDT row: the new HLC would look like a fresh local change and
           // echo back and forth between replicas forever.
           IF \$before == \$after { RETURN NULL; };
-          let \$entry = type::record("$crdtTableName",[record::tb(\$value.id),record::id(\$value.id)]);
+          let \$entry = $target;
           let \$now = time::now();
           let \$deleted = \$event == "DELETE";
           let \$curr = SELECT * from ONLY \$entry;
           IF \$curr==null {
-              UPSERT \$entry SET timestamp=\$now, count=0, deleted=\$deleted, entry=\$value.id, node='$nodeId';
+              UPSERT $target SET timestamp=\$now, count=0, deleted=\$deleted, entry=\$value.id, node='$nodeId';
               RETURN NULL;
           };
           IF \$now <= \$curr.timestamp {
-              UPSERT \$entry SET timestamp=\$curr.timestamp, count=\$curr.count+1, deleted=\$deleted, entry=\$value.id, node='$nodeId';
+              UPSERT $target SET timestamp=\$curr.timestamp, count=\$curr.count+1, deleted=\$deleted, entry=\$value.id, node='$nodeId';
               RETURN NULL;
           };
-          UPSERT \$entry SET timestamp=\$now, count=0, deleted=\$deleted, entry=\$value.id, node='$nodeId';
+          UPSERT $target SET timestamp=\$now, count=0, deleted=\$deleted, entry=\$value.id, node='$nodeId';
           RETURN NULL;
           };
         """);

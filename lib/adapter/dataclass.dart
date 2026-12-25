@@ -162,7 +162,7 @@ class DBDataClassAdapter extends Adapter {
 
   Future<void> delete(DBConstClass data) async {
     if (data is DBModifiableClass && data.deleted) return;
-    await db.delete(data.dbId);
+    await db.query(r'DELETE $id;', vars: {'id': data.dbId});
     if (data is DBModifiableClass) data._deleted = true;
     invalidate(data.dbId);
   }
@@ -205,7 +205,8 @@ class DBDataClassAdapter extends Adapter {
   Future<void> _writeRecord(DBConstClass data, Map<String, dynamic> json,
       {bool full = false}) async {
     if (data is! DBModifiableClass) {
-      await db.upsert(data.dbId, json);
+      await db.query(r'UPSERT $id CONTENT $data RETURN NONE;',
+          vars: {'id': data.dbId, 'data': json});
       return;
     }
     final baseline = data._baseline;

@@ -17,7 +17,7 @@ dependencies:
   flutter_surrealdb:
     git:
       url: https://github.com/bldng1337/flutter_surrealdb.git
-      ref: 8c29187c07a52aadf54addf6a0bb3fc79870e328
+      ref: ca5f23107a212e6fe8ba25de78bc585fb92a7679
 
 dev_dependencies:
   flutter_test:
